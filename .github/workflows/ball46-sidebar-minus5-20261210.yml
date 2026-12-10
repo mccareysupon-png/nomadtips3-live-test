@@ -1,0 +1,59 @@
+name: BALL46 stage desktop sidebar only
+on:
+  push:
+    branches: ['release/sidebar-minus5-20261210']
+    paths: ['.github/workflows/ball46-sidebar-minus5-20261210.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Stage one CSS change from Cloudflare 1100 (no activation)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          node --input-type=module <<'BALL46_STAGE' 
+          import A from 'node:assert/strict'; import path from 'node:path/posix';
+          const {CLOUDFLARE_ACCOUNT_ID:a,CLOUDFLARE_API_TOKEN:t,GITHUB_SHA:sha}=process.env;
+          A(a&&t); A.equal(process.env.GITHUB_RUN_ATTEMPT,'1');
+          const base='1808bede-abf6-4788-970d-7edadb5f7be8', api='https://api.cloudflare.com/client/v4/accounts/'+a+'/workers/scripts/ball46-production';
+          async function cf(p,init={}){const r=await fetch(api+p,{...init,headers:{authorization:'Bearer '+t},signal:AbortSignal.timeout(35000)});if(!r.ok){const x=await r.json().catch(()=>null); throw Error(p+' HTTP '+r.status+' '+JSON.stringify(x?.errors?.map(e=>[e.code,e.message])));}return r;}
+          async function json(p,init){return (await (await cf(p,init)).json()).result;}
+          async function active(){const vs=(await json('/deployments')).deployments[0].versions;A.equal(vs.length,1);A.equal(vs[0].percentage,100);return vs[0].version_id;}
+          A.equal(await active(),base);
+          const [prior,raw]=await Promise.all([json('/versions/'+base),cf('/content/v2')]);
+          A.equal(prior.number,1100);
+          const head=raw.headers.get('cf-worker-main-module-part');
+          const form=await raw.formData();
+          const parts=[...form].filter(([k,v])=>v instanceof Blob&&k!=='metadata');
+          A(parts.length>20,'Expected full Worker module bundle');
+          const keys=new Set(parts.map(([k])=>k)); A.equal(keys.size,parts.length);
+          const mod=new Map(); const referenced=new Set();
+          for(const [k,v] of parts){if(!/javascript|ecmascript/.test(v.type)&&!/\.[cm]?js$/.test(k))continue;const src=await v.text();mod.set(k,src);
+          for(const m of src.matchAll(/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?)["'](\.{1,2}\/[^"'\r\n]+)["']/g)){const joined=path.normalize(path.join(path.dirname(k),m[1]));if(keys.has(joined))referenced.add(joined);}}
+          const roots=[...mod].filter(([k,v])=>!referenced.has(k)&&/\bexport\s+default\b|\bas\s+default\b/.test(v)).map(([k])=>k);
+          const main=head&&keys.has(head)?head:(roots.length===1?roots[0]:null);
+          A(main,'Ambiguous main module; roots '+JSON.stringify(roots));
+          const marker='b46-desktop-left-rail-plus10-20261207';const rule='grid-template-columns:229px minmax(0,1fr)';
+          const match=[...mod].filter(([,src])=>src.includes(marker));A.equal(match.length,1,'Expected one sidebar module');
+          const [name,src]=match[0];A.equal(src.split(marker).length,2);
+          const start=src.indexOf(marker),pos=src.indexOf(rule,start);A(pos>start&&pos-start<280,'Expected production CSS anchor');
+          const patched=src.slice(0,pos)+rule.replace('229px','218.55px')+src.slice(pos+rule.length);
+          const rt=prior.resources.script_runtime;
+          const out=new FormData();out.set('metadata',new Blob([JSON.stringify({
+            main_module:main,keep_assets:true,compatibility_date:rt.compatibility_date,
+            compatibility_flags:rt.compatibility_flags||[],usage_model:rt.usage_model,bindings:prior.resources.bindings,
+            annotations:{'workers/message':'BALL46 sidebar minus 5% only from 1100; staged for validation','workers/commit_sha':sha}
+          })],{type:'application/json'}));
+          for(const [k,v] of parts)out.set(k,k===name?new Blob([patched],{type:v.type}):v,v.name||k);
+          A.equal(await active(),base);
+          const staged=await json('/versions',{method:'POST',body:out});
+          const meta=await json('/versions/'+staged.id);
+          for(const k of ['bindings','script_runtime'])A.deepEqual(meta.resources[k],prior.resources[k],'Unchanged '+k);
+          for(const k of ['handlers','named_handlers'])A.deepEqual(meta.resources.script[k],prior.resources.script[k],'Unchanged '+k);
+          A.equal(await active(),base);
+          console.log(JSON.stringify({stage:'ready',id:staged.id,number:meta.number,rollback:base,modules:parts.length,changed:[name],active:base}));
+          BALL46_STAGE
